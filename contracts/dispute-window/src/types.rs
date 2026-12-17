@@ -8,6 +8,21 @@ use soroban_sdk::{contracttype, Address};
 ///
 /// Discriminants are part of the XDR-serialised ABI.  Append new variants at
 /// the end; never renumber or remove existing ones.
+///
+/// # State transitions
+///
+/// ```text
+/// Pending --(arbiter approves)--> Approved --(claimant withdraws)--> Settled
+/// Pending --(arbiter denies)----> Denied
+/// ```
+///
+/// `Settled` and `Denied` are terminal: no further transition is permitted.
+///
+/// # Invariants
+///
+/// - A claim is created in [`ClaimStatus::Pending`] by `claim_submitted()`.
+/// - Only the arbiter may move a claim out of `Pending`.
+/// - Only the claimant may move an `Approved` claim to `Settled`.
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ClaimStatus {
@@ -22,6 +37,24 @@ pub enum ClaimStatus {
 }
 
 /// Lifecycle state of the dispute window itself.
+///
+/// Discriminants are part of the XDR-serialised ABI.  Append new variants at
+/// the end; never renumber or remove existing ones.
+///
+/// # State transitions
+///
+/// ```text
+/// Pending --(admin opens)--> Open --(deadline / admin closes)--> Closed
+/// Closed  --(arbiter finalises)--> Finalised
+/// ```
+///
+/// # Invariants
+///
+/// - `Open` is the only state in which new claims are accepted.
+/// - `Finalised` is terminal; no claims may be submitted, approved, denied,
+///   or withdrawn once the window is finalised.
+/// - The window may only be opened by the configured admin and only from
+///   [`WindowStatus::Pending`].
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum WindowStatus {
@@ -45,6 +78,20 @@ pub enum WindowStatus {
 /// Every field except `status` and `arbiter_note` is set at claim submission and
 /// is never mutated by later operations; only the arbiter's decision columns
 /// change after submission.
+///
+/// # Invariants
+///
+/// - `claimed_amount > 0` at submission.
+/// - `approved_amount == 0` while `status == ClaimStatus::Pending`.
+/// - `approved_amount <= claimed_amount` once approved.
+/// - `arbiter_note` is `None` until the arbiter acts.
+/// - `submitted_at` is the ledger timestamp of the `claim_submitted()` call.
+///
+/// # Errors
+///
+/// A claim is never constructed for a stream that already has a claim in the
+/// current window; the submission entry point rejects duplicates before this
+/// record is written.
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct Claim {
@@ -71,6 +118,19 @@ pub struct Claim {
 ///
 /// Written atomically by `init`/`open` and read by every entry-point guard.
 /// Never partially updated: each setter rewrites the entire struct.
+///
+/// # Invariants
+///
+/// - `open_time == 0` while `status == WindowStatus::Pending`.
+/// - `deadline > open_time` once the window has been opened.
+/// - `admin` is the sole authority for opening/closing the window and rotating
+///   the arbiter; `arbiter` is the sole authority for claim decisions.
+/// - `stream_contract` is immutable for the lifetime of the window.
+///
+/// # Errors
+///
+/// Entry points that read this record fail if it has not been initialised
+/// (i.e. `DataKey::Config` is absent).
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct WindowConfig {
@@ -98,6 +158,19 @@ pub struct WindowConfig {
 /// Explicit integer discriminants prevent accidental slot collisions if Rust
 /// ever reorders the variants during refactoring (the same precaution as the
 /// governance contract's `DataKey`).
+///
+/// # Invariants
+///
+/// - `Config` is stored in instance storage and is written exactly once by
+///   `init` (then updated atomically by admin setters).
+/// - `Claim(stream_id)` is stored in persistent storage; at most one claim
+///   exists per `stream_id` for the lifetime of the window.
+///
+/// # Errors
+///
+/// Reading a key that has never been written returns `None` from the storage
+/// layer; callers must treat that as an uninitialised-state error rather than
+/// a default value.
 #[contracttype]
 pub enum DataKey {
     /// The window configuration blob (instance storage).
